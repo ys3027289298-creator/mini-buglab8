@@ -1,15 +1,32 @@
 #include "signalfd2.h"
-void sf_init(sf_t *s) { s->n = 0; }
+
+void sf_init(sf_t *s, unsigned cap) {
+    if (cap == 0) cap = SF;
+    if (cap > SF_MAX) cap = SF_MAX;
+    s->head = 0;
+    s->n = 0;
+    s->cap = cap;
+}
+
 int sf_push(sf_t *s, int sig) {
-    /* 满了之后从头部挤掉最旧的，但只挪数据没挪 n，最旧的那个留在原位 */
-    if (s->n >= SF) { for (int i = 0; i < SF - 1; i++) s->sig[i] = s->sig[i + 1]; s->n = SF - 1; }
-    s->sig[s->n++] = sig;
+    unsigned tail = s->head + s->n;
+    if (tail >= s->cap) tail -= s->cap;
+    s->sig[tail] = sig;
+    if (s->n < s->cap) {
+        s->n++;
+    } else {
+        /* 满了：新条落进最旧一条的槽位，head 前移，等于挤掉最旧的 */
+        if (++s->head >= s->cap) s->head = 0;
+    }
     return 1;
 }
+
 int sf_pop(sf_t *s, int *sig) {
-    if (s->n <= 0) return 0;
-    *sig = s->sig[0];
-    for (int i = 0; i < s->n - 1; i++) s->sig[i] = s->sig[i + 1];
+    if (s->n == 0) return 0;
+    *sig = s->sig[s->head];
+    if (++s->head >= s->cap) s->head = 0;
     s->n--;
     return 1;
 }
+
+unsigned sf_len(const sf_t *s) { return s->n; }
