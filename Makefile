@@ -32,6 +32,16 @@ run: all
 clean:
 	rm -rf build
 
+# 容量从 8 到 131072 的每个 2 的幂档位各跑一遍（-O2，含 15ns 阈值）
+sweep:
+	@mkdir -p build/sweep; fail=0; \
+	for cap in 8 16 32 64 128 256 512 1024 2048 4096 8192 16384 32768 65536 131072; do \
+	  $(CC) -D_POSIX_C_SOURCE=200809L -std=c11 -Wall -Wextra -Iinclude -O2 \
+	    -DEP3_CAP=$$cap src/epoll3.c tests/test_epoll3.c -o build/sweep/test_ep3_$$cap || exit 1; \
+	  ./build/sweep/test_ep3_$$cap || fail=1; \
+	done; \
+	exit $$fail
+
 -include $(wildcard build/*/*.d)
 
-.PHONY: all run clean
+.PHONY: all run clean sweep
