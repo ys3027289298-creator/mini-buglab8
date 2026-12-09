@@ -1,0 +1,641 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>危险指针回收监控 · mini-buglab8</title>
+<style>
+  /* 设计令牌：色板取自 dataviz 参考色板（单序列蓝 + 固定状态色），明暗两套各自校验 */
+  :root {
+    color-scheme: light;
+    --page:            #f9f9f7;
+    --surface-1:       #fcfcfb;
+    --text-primary:    #0b0b0b;
+    --text-secondary:  #52514e;
+    --text-muted:      #898781;
+    --series:          #2a78d6;   /* 单序列：顺序蓝 450（浅表面，对比度 >=3:1） */
+    --series-hover:    #1c5cab;   /* 蓝 550，悬停柱 */
+    --grid:            #e1e0d9;   /*  hairline 网格 */
+    --axis:            #c3c2b7;   /* 基线/坐标 */
+    --border:          rgba(11,11,11,0.10);
+    --wash:            rgba(11,11,11,0.045);
+    --seg-active-bg:   #e8f1fc;
+    --status-good:     #0ca30c;
+    --status-critical: #d03b3b;
+    --tooltip-bg:      rgba(11,11,11,0.94);
+    --tooltip-ink:     #f0efec;
+    --tooltip-accent:  #7fb0ef;   /* 深底提示框上的指标强调蓝 */
+    --shadow:          0 1px 2px rgba(11,11,11,0.05), 0 4px 16px rgba(11,11,11,0.05);
+  }
+  @media (prefers-color-scheme: dark) {
+    :root:not([data-theme="light"]) {
+      color-scheme: dark;
+      --page:            #0d0d0d;
+      --surface-1:       #1a1a19;
+      --text-primary:    #f0efec;
+      --text-secondary:  #c3c2b7;
+      --text-muted:      #898781;
+      --series:          #3987e5;   /* 蓝 400（深表面） */
+      --series-hover:    #6da7ec;   /* 蓝 300 */
+      --grid:            #2c2c2a;
+      --axis:            #383835;
+      --border:          rgba(255,255,255,0.10);
+      --wash:            rgba(255,255,255,0.06);
+      --seg-active-bg:   rgba(57,135,229,0.18);
+      --status-good:     #0ca30c;
+      --status-critical: #e66767;
+      --tooltip-bg:      rgba(240,239,236,0.96);
+      --tooltip-ink:     #1a1a19;
+      --tooltip-accent:  #1c5cab;   /* 浅底提示框上的深指标蓝 */
+      --shadow:          0 1px 2px rgba(0,0,0,0.4), 0 4px 16px rgba(0,0,0,0.35);
+    }
+  }
+  :root[data-theme="dark"] {
+    color-scheme: dark;
+    --page:            #0d0d0d;
+    --surface-1:       #1a1a19;
+    --text-primary:    #f0efec;
+    --text-secondary:  #c3c2b7;
+    --text-muted:      #898781;
+    --series:          #3987e5;
+    --series-hover:    #6da7ec;
+    --grid:            #2c2c2a;
+    --axis:            #383835;
+    --border:          rgba(255,255,255,0.10);
+    --wash:            rgba(255,255,255,0.06);
+    --seg-active-bg:   rgba(57,135,229,0.18);
+    --status-good:     #0ca30c;
+    --status-critical: #e66767;
+    --tooltip-bg:      rgba(240,239,236,0.96);
+    --tooltip-ink:     #1a1a19;
+    --tooltip-accent:  #1c5cab;
+    --shadow:          0 1px 2px rgba(0,0,0,0.4), 0 4px 16px rgba(0,0,0,0.35);
+  }
+
+  * { box-sizing: border-box; }
+  html, body { margin: 0; padding: 0; }
+  body {
+    background: var(--page);
+    color: var(--text-primary);
+    font-family: system-ui, -apple-system, "Segoe UI", "PingFang SC",
+                 "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif;
+    font-size: 14px;
+    line-height: 1.5;
+    -webkit-font-smoothing: antialiased;
+  }
+  .app { max-width: 1180px; margin: 0 auto; padding: 20px 20px 40px; }
+
+  /* ---------- 顶栏 ---------- */
+  .topbar { display: flex; align-items: center; gap: 14px; flex-wrap: wrap; margin-bottom: 18px; }
+  .title-block h1 { font-size: 20px; margin: 0; font-weight: 700; letter-spacing: .2px; }
+  .title-block .sub { color: var(--text-secondary); font-size: 12.5px; margin-top: 2px; }
+  .topbar .spacer { flex: 1; }
+  .pill {
+    display: inline-flex; align-items: center; gap: 7px;
+    border: 1px solid var(--border); background: var(--surface-1);
+    border-radius: 999px; padding: 5px 12px; font-size: 12.5px; color: var(--text-secondary);
+    white-space: nowrap;
+  }
+  .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--text-muted); flex: none; }
+  .pill.ok .dot { background: var(--status-good); }
+  .pill.bad .dot { background: var(--status-critical); }
+  .pill.ok { color: var(--text-primary); }
+  .icon-btn, select, .seg button {
+    font: inherit; color: var(--text-primary); background: var(--surface-1);
+    border: 1px solid var(--border); border-radius: 8px; padding: 6px 10px; cursor: pointer;
+  }
+  .icon-btn:hover, select:hover { background: var(--wash); }
+  button:focus-visible, select:focus-visible { outline: 2px solid var(--series); outline-offset: 2px; }
+  .icon-btn { font-size: 12.5px; }
+
+  .conn-banner {
+    display: none; margin-bottom: 14px; padding: 9px 14px; border-radius: 10px;
+    border: 1px solid var(--status-critical); color: var(--text-primary);
+    background: color-mix(in srgb, var(--status-critical) 12%, var(--surface-1));
+    font-size: 13px;
+  }
+  .conn-banner.show { display: block; }
+
+  /* ---------- 控制行（图表上方一行） ---------- */
+  .controls { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin-bottom: 14px; }
+  .seg { display: inline-flex; border: 1px solid var(--border); border-radius: 9px; overflow: hidden; background: var(--surface-1); }
+  .seg button { border: none; border-radius: 0; border-right: 1px solid var(--border); padding: 7px 14px; font-size: 13px; color: var(--text-secondary); background: transparent; }
+  .seg button:last-child { border-right: none; }
+  .seg button[aria-pressed="true"] { background: var(--seg-active-bg); color: var(--text-primary); font-weight: 600; box-shadow: inset 0 -2px 0 var(--series); }
+  .controls label { font-size: 12.5px; color: var(--text-secondary); display: inline-flex; align-items: center; gap: 6px; }
+  .controls select { font-size: 12.5px; padding: 6px 8px; }
+  .updated { margin-left: auto; font-size: 12px; color: var(--text-muted); font-variant-numeric: tabular-nums; }
+
+  /* ---------- 指标卡 ---------- */
+  .tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 12px; margin-bottom: 14px; }
+  .tile {
+    background: var(--surface-1); border: 1px solid var(--border); border-radius: 12px;
+    padding: 14px 16px; box-shadow: var(--shadow); min-width: 0;
+  }
+  .tile .label { font-size: 12.5px; color: var(--text-secondary); display: flex; align-items: center; gap: 6px; }
+  .tile .value { font-size: 26px; font-weight: 650; margin-top: 4px; letter-spacing: .2px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .tile .hint { font-size: 11.5px; color: var(--text-muted); margin-top: 2px; }
+  .tile .value.small { font-size: 20px; padding-top: 5px; }
+
+  /* ---------- 卡片 / 图表 ---------- */
+  .card {
+    background: var(--surface-1); border: 1px solid var(--border); border-radius: 12px;
+    box-shadow: var(--shadow); padding: 16px 18px; margin-bottom: 14px;
+  }
+  .card-head { display: flex; align-items: baseline; gap: 10px; flex-wrap: wrap; margin-bottom: 6px; }
+  .card-head h2 { font-size: 15px; margin: 0; font-weight: 650; }
+  .card-head .note { font-size: 12px; color: var(--text-muted); }
+  .chart-wrap { position: relative; width: 100%; height: 340px; }
+  #chart { display: block; width: 100%; height: 100%; }
+  .chart-empty {
+    position: absolute; inset: 0; display: flex; align-items: center; justify-content: center;
+    color: var(--text-muted); font-size: 13px; pointer-events: none;
+  }
+  .tooltip {
+    position: absolute; z-index: 10; pointer-events: none; display: none;
+    background: var(--tooltip-bg); color: var(--tooltip-ink);
+    border-radius: 8px; padding: 8px 11px; font-size: 12px; line-height: 1.55;
+    box-shadow: 0 6px 20px rgba(0,0,0,.25); white-space: nowrap;
+  }
+  .tooltip .tt-title { font-weight: 700; margin-bottom: 2px; }
+  .tooltip .tt-row { display: flex; justify-content: space-between; gap: 16px; }
+  .tooltip .tt-row b { font-variant-numeric: tabular-nums; }
+  .tooltip .tt-metric b { color: var(--tooltip-accent); }
+
+  /* ---------- 明细表 ---------- */
+  .table-wrap { overflow-x: auto; margin: 0 -6px; padding: 0 6px; }
+  table { width: 100%; border-collapse: collapse; font-size: 13px; min-width: 640px; }
+  th, td { padding: 8px 10px; text-align: right; border-bottom: 1px solid var(--grid); white-space: nowrap; }
+  th:first-child, td:first-child { text-align: left; }
+  th { color: var(--text-secondary); font-size: 12px; font-weight: 600; position: sticky; top: 0; background: var(--surface-1); }
+  td { font-variant-numeric: tabular-nums; color: var(--text-primary); }
+  tbody tr:hover { background: var(--wash); }
+  td.round-cell { font-weight: 600; }
+  td .muted { color: var(--text-muted); }
+  .table-foot { font-size: 12px; color: var(--text-muted); margin-top: 8px; }
+
+  .footer { color: var(--text-muted); font-size: 12px; margin-top: 6px; line-height: 1.7; }
+  code { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 11.5px; background: var(--wash); padding: 1px 5px; border-radius: 5px; }
+
+  @media (max-width: 640px) {
+    .app { padding: 14px 12px 32px; }
+    .chart-wrap { height: 280px; }
+    .updated { margin-left: 0; width: 100%; }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .dot { animation: none !important; }
+  }
+</style>
+</head>
+<body>
+<div class="app">
+  <header class="topbar">
+    <div class="title-block">
+      <h1>危险指针回收监控</h1>
+      <div class="sub">mini-buglab8 · 服务端内存回收路径 · 回收表（recycle）逐轮记录</div>
+    </div>
+    <div class="spacer"></div>
+    <span class="pill" id="healthPill"><span class="dot"></span><span id="healthText">检查中…</span></span>
+    <span class="pill" id="backendPill">后端：—</span>
+    <button class="icon-btn" id="themeBtn" type="button" aria-label="切换明暗主题">主题：自动</button>
+  </header>
+
+  <div class="conn-banner" id="connBanner" role="alert"></div>
+
+  <div class="controls" role="toolbar" aria-label="图表控制">
+    <div class="seg" id="metricSeg" role="group" aria-label="图表指标">
+      <button type="button" data-metric="reclaimed" aria-pressed="true">每轮回收</button>
+      <button type="button" data-metric="scanned" aria-pressed="false">每轮扫描</button>
+      <button type="button" data-metric="busy" aria-pressed="false">仍被保护</button>
+    </div>
+    <label>最近轮数
+      <select id="limitSel">
+        <option value="50">50</option>
+        <option value="100">100</option>
+        <option value="200" selected>200</option>
+        <option value="500">500</option>
+        <option value="1000">1000</option>
+      </select>
+    </label>
+    <label>刷新
+      <select id="intervalSel">
+        <option value="0">暂停</option>
+        <option value="2000" selected>2 秒</option>
+        <option value="5000">5 秒</option>
+        <option value="10000">10 秒</option>
+      </select>
+    </label>
+    <button class="icon-btn" id="refreshBtn" type="button">立即刷新</button>
+    <span class="updated" id="updatedAt">尚未刷新</span>
+  </div>
+
+  <section class="tiles" aria-label="回收汇总">
+    <div class="tile">
+      <div class="label">回收轮数</div>
+      <div class="value" id="tileRounds">—</div>
+      <div class="hint">回收表 recycle 总行数</div>
+    </div>
+    <div class="tile">
+      <div class="label">最大轮次</div>
+      <div class="value" id="tileMaxRound">—</div>
+      <div class="hint">跨进程单调编号</div>
+    </div>
+    <div class="tile">
+      <div class="label">累计回收对象</div>
+      <div class="value" id="tileTotal">—</div>
+      <div class="hint">所有轮次 reclaimed 之和</div>
+    </div>
+    <div class="tile">
+      <div class="label">当前展示后端</div>
+      <div class="value small" id="tileBackend">—</div>
+      <div class="hint" id="tileBackendHint">sqlite 不可用时回退 CSV</div>
+    </div>
+  </section>
+
+  <section class="card">
+    <div class="card-head">
+      <h2 id="chartTitle">每轮回收数量</h2>
+      <span class="note" id="chartNote">柱高 = 该轮实际回收对象数；悬停查看轮次明细</span>
+    </div>
+    <div class="chart-wrap" id="chartWrap">
+      <canvas id="chart" role="img" aria-label="每轮回收数量柱状图"></canvas>
+      <div class="chart-empty" id="chartEmpty">暂无回收记录</div>
+      <div class="tooltip" id="tooltip"></div>
+    </div>
+  </section>
+
+  <section class="card">
+    <div class="card-head">
+      <h2>轮次明细</h2>
+      <span class="note">按轮次倒序 · 与图表同一份接口数据</span>
+    </div>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th scope="col">轮次</th>
+            <th scope="col">单调时刻 (s)</th>
+            <th scope="col">触发线程</th>
+            <th scope="col">扫描</th>
+            <th scope="col">回收</th>
+            <th scope="col">仍保护</th>
+            <th scope="col">累计回收</th>
+          </tr>
+        </thead>
+        <tbody id="roundTbody"></tbody>
+      </table>
+    </div>
+    <div class="table-foot" id="tableFoot"></div>
+  </section>
+
+  <div class="footer">
+    数据来自 <code>GET /summary</code> 与 <code>GET /rounds?limit=N</code>（<code>GET /health</code> 探活），
+    由 <code>hz_srv</code> 直接读取回收表；发布/清槽同槽成对、任何槽中挂着的对象不得回收。
+  </div>
+</div>
+
+<script>
+(function () {
+  'use strict';
+
+  var METRICS = {
+    reclaimed: { label: '每轮回收数量', field: 'reclaimed', unit: '个' },
+    scanned:   { label: '每轮扫描数量', field: 'scanned',   unit: '个' },
+    busy:      { label: '每轮仍被保护数量', field: 'busy', unit: '个' }
+  };
+
+  var state = {
+    summary: null, rows: [], health: false, lastOk: 0,
+    metric: 'reclaimed', limit: 200, intervalMs: 2000,
+    hover: -1, timer: null, theme: 'light'
+  };
+
+  var el = function (id) { return document.getElementById(id); };
+  var canvas = el('chart'), ctx = canvas.getContext('2d');
+  var wrap = el('chartWrap'), tooltip = el('tooltip'), empty = el('chartEmpty');
+
+  /* ---------------- 主题 ---------------- */
+  function applyTheme(t) {
+    state.theme = t;
+    document.documentElement.setAttribute('data-theme', t);
+    el('themeBtn').textContent = '主题：' + (t === 'dark' ? '深色' : '浅色');
+    try { localStorage.setItem('hz-theme', t); } catch (e) {}
+    drawChart();
+  }
+  (function initTheme() {
+    var saved = null;
+    try { saved = localStorage.getItem('hz-theme'); } catch (e) {}
+    if (saved === 'light' || saved === 'dark') applyTheme(saved);
+    else {
+      var dark = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches;
+      applyTheme(dark ? 'dark' : 'light');
+      if (window.matchMedia) {
+        window.matchMedia('(prefers-color-scheme: dark)').addEventListener('change', function (e) {
+          var s = null; try { s = localStorage.getItem('hz-theme'); } catch (err) {}
+          if (!s) applyTheme(e.matches ? 'dark' : 'light');
+        });
+      }
+    }
+  })();
+  el('themeBtn').addEventListener('click', function () {
+    applyTheme(state.theme === 'dark' ? 'light' : 'dark');
+  });
+
+  /* ---------------- 工具 ---------------- */
+  function fmtInt(n) { return Number(n || 0).toLocaleString('zh-CN'); }
+  function fmtAxis(v) {
+    if (v >= 1000000) return (v / 1000000).toString().replace(/\.0$/, '') + 'M';
+    if (v >= 1000) return (v / 1000).toString().replace(/\.0$/, '') + 'K';
+    return String(Math.round(v));
+  }
+  function cssVar(name) {
+    return getComputedStyle(document.documentElement).getPropertyValue(name).trim();
+  }
+  function esc(s) {
+    return String(s == null ? '' : s).replace(/[&<>"']/g, function (c) {
+      return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c];
+    });
+  }
+  function niceStep(raw) {
+    if (raw <= 0) return 1;
+    var pow = Math.pow(10, Math.floor(Math.log10(raw)));
+    var n = raw / pow;
+    var step = n <= 1 ? 1 : n <= 2 ? 2 : n <= 5 ? 5 : 10;
+    return step * pow;
+  }
+
+  function fetchJSON(url) {
+    var ctrl = new AbortController();
+    var to = setTimeout(function () { ctrl.abort(); }, 6000);
+    return fetch(url, { signal: ctrl.signal, cache: 'no-store' })
+      .then(function (r) {
+        if (!r.ok) throw new Error('HTTP ' + r.status);
+        return r.json();
+      })
+      .finally(function () { clearTimeout(to); });
+  }
+
+  /* ---------------- 数据轮询 ---------------- */
+  function poll() {
+    return Promise.allSettled([
+      fetchJSON('/summary'),
+      fetchJSON('/rounds?limit=' + state.limit),
+      fetchJSON('/health')
+    ]).then(function (res) {
+      var sumR = res[0], roundsR = res[1], healthR = res[2];
+      var hadError = sumR.status === 'rejected' || roundsR.status === 'rejected';
+      if (sumR.status === 'fulfilled') state.summary = sumR.value;
+      if (roundsR.status === 'fulfilled' && Array.isArray(roundsR.value)) state.rows = roundsR.value;
+      state.health = healthR.status === 'fulfilled' && healthR.value && healthR.value.status === 'ok';
+      state.lastOk = Date.now();
+      renderAll(hadError);
+    });
+  }
+
+  function scheduleTimer() {
+    if (state.timer) { clearInterval(state.timer); state.timer = null; }
+    if (state.intervalMs > 0) state.timer = setInterval(poll, state.intervalMs);
+  }
+
+  el('metricSeg').addEventListener('click', function (e) {
+    var btn = e.target.closest('button[data-metric]');
+    if (!btn) return;
+    state.metric = btn.getAttribute('data-metric');
+    Array.prototype.forEach.call(this.querySelectorAll('button'), function (b) {
+      b.setAttribute('aria-pressed', b === btn ? 'true' : 'false');
+    });
+    el('chartTitle').textContent = METRICS[state.metric].label;
+    state.hover = -1;
+    tooltip.style.display = 'none';
+    drawChart();
+  });
+  el('limitSel').addEventListener('change', function () {
+    state.limit = parseInt(this.value, 10) || 200;
+    poll();
+  });
+  el('intervalSel').addEventListener('change', function () {
+    state.intervalMs = parseInt(this.value, 10) || 0;
+    scheduleTimer();
+    if (state.intervalMs > 0) poll();
+  });
+  el('refreshBtn').addEventListener('click', poll);
+
+  /* ---------------- 渲染：指标卡 / 状态 / 表格 ---------------- */
+  function renderTiles() {
+    var s = state.summary;
+    el('tileRounds').textContent = s ? fmtInt(s.rounds) : '—';
+    el('tileMaxRound').textContent = s ? fmtInt(s.max_round) : '—';
+    el('tileTotal').textContent = s ? fmtInt(s.total_reclaimed) : '—';
+    var backend = s ? s.backend : null;
+    el('tileBackend').textContent = backend === 'sqlite' ? 'SQLite' : backend === 'csv' ? 'CSV' : '—';
+    el('tileBackendHint').textContent = backend === 'csv' ? 'sqlite 不可用，已回退 CSV' : 'recycle 表 · WAL';
+    el('backendPill').textContent = '后端：' + (backend === 'sqlite' ? 'SQLite 回收表' : backend === 'csv' ? 'CSV 回退' : '—');
+
+    var pill = el('healthPill'), ht = el('healthText'), banner = el('connBanner');
+    if (state.health) {
+      pill.className = 'pill ok'; ht.textContent = '服务健康';
+      banner.classList.remove('show'); banner.textContent = '';
+    } else {
+      pill.className = 'pill bad'; ht.textContent = '接口不可达';
+      banner.classList.add('show');
+      banner.textContent = '无法从 hz_srv 获取回收数据（/summary、/rounds 或 /health 失败）。' +
+        '请确认服务进程在运行、端口正确；页面保留最后一次成功加载的数据。';
+    }
+    el('updatedAt').textContent = '最后刷新 ' + new Date(state.lastOk).toLocaleTimeString('zh-CN', { hour12: false });
+  }
+
+  function renderTable() {
+    var tb = el('roundTbody');
+    var rows = state.rows;
+    if (!rows.length) {
+      tb.innerHTML = '<tr><td colspan="7" style="text-align:center;color:var(--text-muted);padding:22px">暂无回收记录</td></tr>';
+    } else {
+      var html = '';
+      for (var i = rows.length - 1; i >= 0; i--) {
+        var r = rows[i];
+        html += '<tr>' +
+          '<td class="round-cell">#' + fmtInt(r.round) + '</td>' +
+          '<td>' + Number(r.ts).toFixed(2) + '</td>' +
+          '<td>' + fmtInt(r.thread_id) + '</td>' +
+          '<td>' + fmtInt(r.scanned) + '</td>' +
+          '<td><b>' + fmtInt(r.reclaimed) + '</b></td>' +
+          '<td>' + fmtInt(r.busy) + '</td>' +
+          '<td>' + fmtInt(r.total) + '</td>' +
+        '</tr>';
+      }
+      tb.innerHTML = html;
+    }
+    el('tableFoot').textContent = rows.length
+      ? '显示第 ' + rows[0].round + ' – ' + rows[rows.length - 1].round + ' 轮（共 ' + rows.length + ' 条，接口上限 1000）'
+      : '';
+    canvas.setAttribute('aria-label', METRICS[state.metric].label + '柱状图，共 ' + rows.length + ' 轮，完整数据见下方明细表');
+  }
+
+  function renderAll(hadError) {
+    renderTiles();
+    renderTable();
+    drawChart();
+  }
+
+  /* ---------------- 渲染：柱状图 ---------------- */
+  var geom = null;
+
+  function drawChart() {
+    var W = wrap.clientWidth, H = wrap.clientHeight;
+    if (!W || !H) return;
+    var dpr = window.devicePixelRatio || 1;
+    if (canvas.width !== Math.round(W * dpr) || canvas.height !== Math.round(H * dpr)) {
+      canvas.width = Math.round(W * dpr);
+      canvas.height = Math.round(H * dpr);
+    }
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, W, H);
+
+    var rows = state.rows;
+    if (!rows.length) { empty.style.display = 'flex'; geom = null; tooltip.style.display = 'none'; return; }
+    empty.style.display = 'none';
+
+    var m = METRICS[state.metric];
+    var pad = { l: 58, r: 16, t: 16, b: 34 };
+    var plotW = W - pad.l - pad.r;
+    var plotH = H - pad.t - pad.b;
+
+    var maxV = 1;
+    for (var i = 0; i < rows.length; i++) { var v = Number(rows[i][m.field]) || 0; if (v > maxV) maxV = v; }
+    var step = niceStep(maxV / 4);
+    var yMax = Math.ceil(maxV / step) * step;
+    if (yMax <= 0) yMax = step;
+
+    var grid = cssVar('--grid'), axis = cssVar('--axis'), muted = cssVar('--text-muted');
+    var series = cssVar('--series'), hoverC = cssVar('--series-hover');
+
+    /* 网格 + Y 轴刻度（hairline，克制） */
+    ctx.font = '11px system-ui, -apple-system, "Segoe UI", "Microsoft YaHei", sans-serif';
+    ctx.textBaseline = 'middle';
+    ctx.lineWidth = 1;
+    var ticks = Math.round(yMax / step);
+    for (var t = 0; t <= ticks; t++) {
+      var val = t * step;
+      var y = pad.t + plotH - (val / yMax) * plotH;
+      ctx.strokeStyle = t === 0 ? axis : grid;
+      ctx.beginPath();
+      ctx.moveTo(pad.l, Math.round(y) + 0.5);
+      ctx.lineTo(pad.l + plotW, Math.round(y) + 0.5);
+      ctx.stroke();
+      ctx.fillStyle = muted;
+      ctx.textAlign = 'right';
+      ctx.fillText(fmtAxis(val), pad.l - 8, y);
+    }
+
+    var n = rows.length;
+    var slot = plotW / n;
+    var bw = Math.max(1, Math.min(24, slot - 2));
+    geom = { pad: pad, plotW: plotW, plotH: plotH, slot: slot, bw: bw, yMax: yMax, H: H, W: W };
+
+    function roundTopRect(x, y, w, h, r) {
+      r = Math.min(r, w / 2, h);
+      ctx.beginPath();
+      ctx.moveTo(x, y + h);
+      ctx.lineTo(x, y + r);
+      ctx.arcTo(x, y, x + r, y, r);
+      ctx.lineTo(x + w - r, y);
+      ctx.arcTo(x + w, y, x + w, y + r, r);
+      ctx.lineTo(x + w, y + h);
+      ctx.closePath();
+    }
+
+    /* 柱：数据端 4px 圆角、基线方角；细柱退化为矩形 */
+    for (var j = 0; j < n; j++) {
+      var rv = Number(rows[j][m.field]) || 0;
+      if (rv <= 0) continue;
+      var bh = Math.max(1, (rv / yMax) * plotH);
+      var x = pad.l + j * slot + (slot - bw) / 2;
+      var yTop = pad.t + plotH - bh;
+      ctx.fillStyle = state.hover === j ? hoverC : series;
+      if (bw >= 6 && bh >= 5) { roundTopRect(x, yTop, bw, bh, 4); ctx.fill(); }
+      else { ctx.fillRect(x, yTop, bw, bh); }
+    }
+
+    /* X 轴轮次标签：最多约 6 个；首标签左对齐、末标签右对齐到绘图区边缘，
+     * 避免七位轮次号居中时被画布边界裁切。 */
+    ctx.fillStyle = muted;
+    ctx.textBaseline = 'top';
+    var labelEvery = Math.max(1, Math.ceil(n / 6));
+    var yLab = pad.t + plotH + 10;
+    for (var k = 0; k < n; k += labelEvery) {
+        if (k === 0) {
+            ctx.textAlign = 'left';
+            ctx.fillText('#' + fmtInt(rows[0].round), pad.l, yLab);
+        } else {
+            var lx = pad.l + k * slot + slot / 2;
+            ctx.textAlign = 'center';
+            ctx.fillText('#' + fmtInt(rows[k].round), lx, yLab);
+        }
+    }
+    /* 末轮标签保证出现，右对齐到绘图区右缘 */
+    if ((n - 1) % labelEvery !== 0) {
+        ctx.textAlign = 'right';
+        ctx.fillText('#' + fmtInt(rows[n - 1].round), pad.l + plotW, yLab);
+    }
+
+    /* 悬停柱的强调描边/定位由 tooltip 承担；清空失效悬停 */
+    if (state.hover >= n) state.hover = -1;
+  }
+
+  /* ---------------- 悬停交互（命中带=整个槽位，大于柱体） ---------------- */
+  function barIndexFromEvent(e) {
+    if (!geom || !state.rows.length) return -1;
+    var rect = canvas.getBoundingClientRect();
+    var mx = e.clientX - rect.left;
+    var my = e.clientY - rect.top;
+    var g = geom;
+    if (mx < g.pad.l || mx > g.pad.l + g.plotW || my < g.pad.t - 4 || my > g.pad.t + g.plotH + 4) return -1;
+    var idx = Math.floor((mx - g.pad.l) / g.slot);
+    return Math.max(0, Math.min(state.rows.length - 1, idx));
+  }
+
+  canvas.addEventListener('mousemove', function (e) {
+    var idx = barIndexFromEvent(e);
+    if (idx !== state.hover) { state.hover = idx; drawChart(); }
+    if (idx < 0) { tooltip.style.display = 'none'; return; }
+    var r = state.rows[idx], m = METRICS[state.metric];
+    tooltip.innerHTML =
+      '<div class="tt-title">第 #' + fmtInt(r.round) + ' 轮</div>' +
+      '<div class="tt-row"><span>触发线程</span><b>tid ' + fmtInt(r.thread_id) + '</b></div>' +
+      '<div class="tt-row"><span>扫描节点</span><b>' + fmtInt(r.scanned) + '</b></div>' +
+      '<div class="tt-row tt-metric"><span>' + esc(m.label.replace('每轮', '').replace('数量', '')) + '</span><b>' + fmtInt(r[m.field]) + ' ' + m.unit + '</b></div>' +
+      '<div class="tt-row"><span>仍被保护</span><b>' + fmtInt(r.busy) + '</b></div>' +
+      '<div class="tt-row"><span>累计回收</span><b>' + fmtInt(r.total) + '</b></div>';
+    tooltip.style.display = 'block';
+    var wrapRect = wrap.getBoundingClientRect();
+    var tw = tooltip.offsetWidth, th = tooltip.offsetHeight;
+    var tx = e.clientX - wrapRect.left + 14;
+    var ty = e.clientY - wrapRect.top - th - 10;
+    if (tx + tw > wrap.clientWidth - 4) tx = e.clientX - wrapRect.left - tw - 14;
+    if (ty < 0) ty = e.clientY - wrapRect.top + 16;
+    tooltip.style.left = Math.max(4, tx) + 'px';
+    tooltip.style.top = Math.max(4, ty) + 'px';
+  });
+  canvas.addEventListener('mouseleave', function () {
+    state.hover = -1; tooltip.style.display = 'none'; drawChart();
+  });
+
+  /* 触屏：点按显示该柱 tooltip */
+  canvas.addEventListener('touchstart', function (e) {
+    if (e.touches.length !== 1) return;
+    var t = e.touches[0];
+    var idx = barIndexFromEvent({ clientX: t.clientX, clientY: t.clientY });
+    if (idx >= 0) { state.hover = idx; drawChart(); }
+  }, { passive: true });
+
+  /* 尺寸变化重绘 */
+  if (window.ResizeObserver) new ResizeObserver(function () { drawChart(); }).observe(wrap);
+  else window.addEventListener('resize', drawChart);
+
+  /* ---------------- 启动 ---------------- */
+  scheduleTimer();
+  poll();
+})();
+</script>
+</body>
+</html>

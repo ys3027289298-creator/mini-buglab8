@@ -1,3 +1,10 @@
 build/
 *.o
 *.d
+
+# 危险指针运行时产物（回收数据库、WAL、长压日志）；hz_matrix.txt 保留为验收证据
+artifacts/*.db
+artifacts/*.db-wal
+artifacts/*.db-shm
+artifacts/*.csv
+artifacts/longrun.log
